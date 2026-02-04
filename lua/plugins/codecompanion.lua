@@ -72,7 +72,7 @@ return {
         name = "Copilot",
         schema = {
           model = {
-            default = "claude-haiku-4.5", -- 你的默认模型
+            default = "claude-opus-4.5", -- 你的默认模型
             -- 🔴【核心修复】使用 Map 结构并指定 endpoint="responses" 以激活工具
             choices = {
               ["claude-haiku-4.5"] = {
@@ -240,7 +240,61 @@ return {
           },
         },
       },
+      rules = {
+        -- 1. 全局架构组 (将被自动加载)
+        devops_arch = {
+          description = "DevOps 架构总览 (始终加载)",
+          enabled = function()
+            return vim.fn.isdirectory(vim.fn.getcwd() .. "/docs/rules") == 1
+          end,
+          parser = "codecompanion", -- 🔴 小写！
+          files = {
+            "docs/rules/arch.md", -- 🔴 使用相对路径
+          },
+        },
 
+        -- 2. 模块细分组 (使用嵌套 files 结构)
+        devops_modules = {
+          description = "DevOps 具体模块 (按需加载)",
+          enabled = function()
+            return vim.fn.isdirectory(vim.fn.getcwd() .. "/docs/rules") == 1
+          end,
+          parser = "codecompanion",
+          -- 🔴 正确的嵌套结构：files 内使用 ["name"] = { description, files }
+          files = {
+            ["build"] = {
+              description = "编译系统 (Build)",
+              files = { "docs/rules/build.md" },
+            },
+            ["test"] = {
+              description = "测试框架 (Test)",
+              files = { "docs/rules/test.md" },
+            },
+            ["schedule"] = {
+              description = "调度流水线 (Schedule)",
+              files = { "docs/rules/schedule.md" },
+            },
+            ["data"] = {
+              description = "数据与制品 (Data/Artifact)",
+              files = { "docs/rules/data.md" },
+            },
+          },
+        },
+
+        opts = {
+          chat = {
+            enabled = true,
+            -- 🔴 autoload 应返回字符串，不是数组
+            autoload = function()
+              local rules_path = vim.fn.getcwd() .. "/docs/rules"
+              if vim.fn.isdirectory(rules_path) == 1 then
+                return "devops_arch" -- 返回字符串
+              end
+              return "default"
+            end,
+          },
+        },
+      },
       -- 外观配置
       display = {
         chat = {
@@ -269,7 +323,7 @@ return {
   end,
   keys = {
     { "<leader>ac", "<cmd>CodeCompanionChat Toggle<cr>", desc = "Chat Window" },
-    { "<leader>aa", "<cmd>CodeCompanionActions<cr>", desc = "Actions Palette" },
+    { "<leader>aa", "<cmd>CodeCompanionActions<cr>", desc = "Actions Palette", mode = { "n", "v" } },
     { "ga", ":<C-u>'<,'>CodeCompanion<cr>", mode = "v", desc = "Inline Edit (Visual)" },
     { "ga", "<cmd>CodeCompanion<cr>", mode = "n", desc = "Inline Edit (Normal)" },
     { "<leader>ab", "<cmd>CodeCompanionChat Add<cr>", desc = "Add to Chat", mode = "v" },
