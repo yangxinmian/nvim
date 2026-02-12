@@ -11,7 +11,7 @@ return {
       cmd = "Copilot",
       event = "InsertEnter",
       init = function()
-        local proxy = "http://127.0.0.1:7890" 
+        local proxy = "http://127.0.0.1:7890"
         vim.env.http_proxy = proxy
         vim.env.https_proxy = proxy
         vim.env.no_proxy = "localhost,127.0.0.1"
@@ -22,211 +22,347 @@ return {
     },
   },
   config = function()
-
-    -- =================================================================
-    -- 辅助函数：查找 .git 所在的根目录
-    -- =================================================================
-    local function get_project_root()
-      -- 从当前工作目录开始，向上查找 .git 文件夹
-      local items = vim.fs.find(".git", {
-        path = vim.fn.getcwd(),
-        upward = true,
-        type = "directory",
-        stop = vim.env.HOME, -- 防止一直扫描到根目录
-      })
-      
-      -- 如果找到了，返回 .git 所在的父目录
-      if #items > 0 then
-        return vim.fs.dirname(items[1])
+    -- ===============================================================
+    -- 辅助：修复 Gemini 并行工具调用时串联的 JSON arguments
+    -- 复用上游 gemini.lua 的实现 (PR #2629, #2646)
+    -- 上游仅在独立 gemini 适配器中修复，Copilot 适配器走 openai
+    -- 的 chat_output 路径，不会调用此修复 (issue #2620)
+    -- ===============================================================
+    local function fix_concatenated_tools(tool_call)
+      if not (tool_call["function"] and tool_call["function"]["arguments"]) then
+        return
       end
-      
-      -- 如果没找到（非 Git 项目），回退到默认的当前目录
-      return vim.fn.getcwd()
+      local args = tool_call["function"]["arguments"]
+      if type(args) ~= "string" then return end
+      if pcall(vim.json.decode, args) then return end
+
+      local depth, escaped, in_string, node_end = 0, false, false, nil
+      for i = 1, #args do
+        local c = args:sub(i, i)
+        if escaped then escaped = false
+        elseif c == "\\" and in_string then escaped = true
+        elseif c == '"' then in_string = not in_string
+        elseif not in_string then
+          if c == "{" then depth = depth + 1
+          elseif c == "}" then
+            depth = depth - 1
+            if depth == 0 then node_end = i; break end
+          end
+        end
+      end
+      if node_end and node_end < #args then
+        tool_call["function"]["arguments"] = args:sub(1, node_end)
+      end
     end
 
-    -- [A] 智谱 AI (Zhipu)
-    local function zhipu_adapter()
-      return require("codecompanion.adapters").extend("openai", {
-        name = "Zhipu",
-        env = {
-          -- 你的 API Key
-          api_key = "255c45c7c22b4fd7b004c109296e0590.VIpyjrM0EJFzB5YP",
-        },
-        -- Main 分支的 OpenAI 适配器非常灵活，直接填完整 URL 即可
-        url = "https://open.bigmodel.cn/api/paas/v4/chat/completions",
-        schema = {
-          model = {
-            default = "glm-4.7-flashx",
-            choices = { "glm-4.7", "glm-4.7-flash", "glm-4.7-flashx", "glm-z1-flash" },
-          },
-          -- 防止长回复截断
-          max_tokens = { default = 8192 },
-        },
-      })
+    -- ===============================================================
+    -- 辅助：截断过长的单条消息内容
+    -- 工具输出（read_file, cmd_runner, grep_search 等）经常返回
+    -- 大量文本，累积后导致上下文溢出
+    -- ===============================================================
+    local MAX_MSG_CHARS = 12000  -- 单条消息最大字符数 (~3000 tokens)
+    local MAX_TOTAL_CHARS = 300000 -- 全部消息最大字符总数 (~80K tokens)
+
+    ---截断单条消息内容，保留头尾
+    ---@param content string
+    ---@param max_chars number
+    ---@return string
+    local function truncate_content(content, max_chars)
+      if not content or type(content) ~= "string" or #content <= max_chars then
+        return content
+      end
+      local keep = math.floor(max_chars / 2)
+      local head = content:sub(1, keep)
+      local tail = content:sub(-keep)
+      return head
+        .. "\n\n... [TRUNCATED: original "
+        .. #content
+        .. " chars → "
+        .. max_chars
+        .. " chars] ...\n\n"
+        .. tail
     end
 
-    -- [B] Copilot (关键修复版：支持 Tools)
-    local function copilot_adapter()
-      return require("codecompanion.adapters").extend("copilot", {
-        name = "Copilot",
-        schema = {
-          model = {
-            default = "claude-opus-4.6", -- 你的默认模型
-            -- 🔴【核心修复】使用 Map 结构并指定 endpoint="responses" 以激活工具
-            choices = {
-              ["claude-haiku-4.5"] = {
-                opts = { can_use_tools = true, can_stream = true },
-              },
-              ["claude-3.5-sonnet"] = {
-                opts = { can_use_tools = true, can_stream = true },
-              },
-              ["claude-opus-4.6"] = { -- 如果将来支持，预留位置
-                opts = { can_use_tools = true, can_stream = true },
-              },
-              ["gpt-4o"] = {
-                opts = { can_use_tools = true, can_stream = true },
-              },
-            },
-          },
-        },
-      })
+    ---估算全部消息的总字符数
+    ---@param msgs table
+    ---@return number
+    local function estimate_total_chars(msgs)
+      local total = 0
+      for _, msg in ipairs(msgs) do
+        if type(msg.content) == "string" then
+          total = total + #msg.content
+        end
+        -- 工具调用的 arguments 也占 token
+        if msg.tool_calls then
+          for _, tc in ipairs(msg.tool_calls) do
+            if tc["function"] and tc["function"]["arguments"] then
+              total = total + #tc["function"]["arguments"]
+            end
+          end
+        end
+      end
+      return total
     end
 
-    -- [C] Google Gemini
-    local function gemini_adapter()
-      return require("codecompanion.adapters").extend("gemini", {
-        env = {
-          api_key = "GEMINI_API_KEY", -- 请确保环境变量已设置
-        },
-        schema = {
-          model = {
-            default = "gemini-2.0-flash-exp",
-            choices = { "gemini-2.0-flash-exp", "gemini-1.5-pro" },
-          },
-        },
-      })
+    -- ===============================================================
+    -- 通用 Copilot form_messages 包装器
+    -- 通过 extend() 的 handlers 覆盖注入，不修改全局模块
+    -- extend() = deepcopy + merge → 创建独立实例，官方 API
+    -- ===============================================================
+    local function make_copilot_form_messages(opts)
+      opts = opts or {}
+      return function(self, messages)
+        local base = require("codecompanion.adapters.http.copilot")
+        local result = base.handlers.form_messages(self, messages)
+        if not (result and result.messages and #result.messages > 0) then
+          return result
+        end
+
+        -- 修复 1: Gemini 工具调用 JSON 串联
+        if opts.fix_tools ~= false then
+          for _, msg in ipairs(result.messages) do
+            if msg.tool_calls then
+              for _, tc in ipairs(msg.tool_calls) do
+                fix_concatenated_tools(tc)
+              end
+            end
+          end
+        end
+
+        -- 修复 2: 截断过长的工具输出，防止上下文溢出
+        for _, msg in ipairs(result.messages) do
+          if msg.role == "tool" or (msg.role == "user" and msg.content and #msg.content > MAX_MSG_CHARS) then
+            msg.content = truncate_content(msg.content, MAX_MSG_CHARS)
+          end
+        end
+
+        -- 修复 3: 总字符数超限时，裁剪中间历史（保留系统提示 + 最近对话）
+        -- 注意：必须确保 tool_calls(assistant) 和 tool_call_id(tool) 成对保留
+        -- OpenAI API 要求两者严格配对，否则会报 tool_call_id not found 错误
+        if estimate_total_chars(result.messages) > MAX_TOTAL_CHARS then
+          local keep_recent = 20 -- 保留最近 N 条消息（向前扩展以保证配对完整）
+          local new_msgs = {}
+
+          -- 1) 保留开头的连续 system 消息
+          local sys_end = 0
+          for i, msg in ipairs(result.messages) do
+            if msg.role == "system" then
+              table.insert(new_msgs, msg)
+              sys_end = i
+            else
+              break
+            end
+          end
+
+          -- 2) 计算保留区域的起始位置，并向前扩展以保证 tool_call 配对完整
+          local start_recent = math.max(sys_end + 1, #result.messages - keep_recent + 1)
+
+          -- 向前扩展：如果 start_recent 处是 tool 消息，则需要找到对应的 assistant(tool_calls)
+          while start_recent > sys_end + 1 do
+            local msg = result.messages[start_recent]
+            if msg and (msg.role == "tool" or msg.tool_call_id) then
+              -- 这是一条孤立的 tool 结果，向前找对应的 assistant
+              start_recent = start_recent - 1
+            else
+              break
+            end
+          end
+
+          -- 3) 插入裁剪提示
+          local cut_count = start_recent - sys_end - 1
+          if cut_count > 0 then
+            table.insert(new_msgs, {
+              role = "user",
+              content = string.format(
+                "[Context window optimization: %d earlier messages were removed. Use /compact to create a summary if needed.]",
+                cut_count
+              ),
+            })
+          end
+
+          -- 4) 保留从 start_recent 到末尾的消息（tool_call 配对已完整）
+          for i = start_recent, #result.messages do
+            table.insert(new_msgs, result.messages[i])
+          end
+          result.messages = new_msgs
+        end
+
+        -- 修复 4: Claude/Copilot API 不支持 assistant message prefill
+        -- 必须在所有消息变换（截断、裁剪）之后执行
+        -- 自动检测模型名称，对所有 Claude 模型始终启用
+        -- 注意：Copilot API 代理层会检查所有 assistant 消息的 content 字段
+        -- content=nil/"" 均会被视为 prefill 意图，导致 400 错误
+        local model_name = self.schema and self.schema.model and self.schema.model.default
+        if type(model_name) == "function" then
+          model_name = model_name(self)
+        end
+        local is_claude = opts.claude_prefill
+          or (type(model_name) == "string" and model_name:find("claude"))
+        if is_claude then
+          for _, msg in ipairs(result.messages) do
+            if msg.role == "assistant" then
+              -- 补全 content：nil/vim.NIL/空字符串 均替换为非空占位符
+              -- Copilot 代理层将空字符串视为 prefill 意图
+              if msg.content == nil or msg.content == vim.NIL or msg.content == "" then
+                msg.content = "."
+              end
+            end
+          end
+          local last = result.messages[#result.messages]
+          if last and last.role ~= "user" then
+            table.insert(result.messages, { role = "user", content = "Continue." })
+          end
+        end
+
+        return result
+      end
     end
 
-    -- [D] DeepSeek
-    local function deepseek_adapter()
-      return require("codecompanion.adapters").extend("openai", {
-        name = "DeepSeek",
-        env = {
-          api_key = "DEEPSEEK_API_KEY",
-        },
-        url = "https://api.deepseek.com/chat/completions",
-        schema = {
-          model = {
-            default = "deepseek-chat",
-            choices = { "deepseek-chat", "deepseek-reasoner" },
-          },
-        },
-      })
+    -- ===============================================================
+    -- 通用 format_tool_calls 包装器
+    -- 在工具执行前修复串联 JSON (chat_output 累积阶段已损坏)
+    -- form_messages 只修复「下次发送」的历史，无法修复「当前轮」
+    -- ===============================================================
+    local function make_copilot_format_tool_calls()
+      return function(self, tools)
+        local base = require("codecompanion.adapters.http.copilot")
+        local result = base.handlers.tools.format_tool_calls(self, tools)
+        if result then
+          for _, tc in ipairs(result) do
+            fix_concatenated_tools(tc)
+          end
+        end
+        return result
+      end
     end
 
-    -- [E] Anthropic Claude
-    local function anthropic_adapter()
-      return require("codecompanion.adapters").extend("anthropic", {
-        env = {
-          api_key = "ANTHROPIC_API_KEY",
-        },
-      })
-    end
-
-    -- [3] 系统提示词
-    local function get_chat_system_prompt()
-      return [[
-你是一名拥有 Linux 完整操作权限的超级智能 Agent。
-当用户要求创建、修改、查询时，**必须**调用工具 (cmd_runner, create_file 等)。
-禁止仅用文字回复。
-]]
-    end
-
-    -- =================================================================
-    -- [4] 主 Setup 配置
-    -- =================================================================
+    -- ===============================================================
+    -- Setup
+    -- ===============================================================
     require("codecompanion").setup({
-      -- 注册所有适配器 (新版本需要放在 adapters.http 下)
       adapters = {
         http = {
-          -- 多智能体工作流适配器别名 (基于 copilot)
+          copilot = function()
+            return require("codecompanion.adapters").extend("copilot", {
+              schema = {
+                model = { default = "claude-opus-4.6" },
+                max_tokens = { default = 16384 },
+              },
+              handlers = {
+                form_messages = make_copilot_form_messages({ fix_tools = true, claude_prefill = true }),
+              },
+            })
+          end,
           opus = function()
             return require("codecompanion.adapters").extend("copilot", {
               schema = {
-                model = {
-                  default = "claude-opus-4.6",
-                  choices = {
-                    ["claude-opus-4.6"] = { opts = { can_use_tools = true, can_stream = true } },
-                  },
-                },
+                model = { default = "claude-opus-4.6" },
+                max_tokens = { default = 16384 },
+              },
+              handlers = {
+                form_messages = make_copilot_form_messages({ fix_tools = true, claude_prefill = true }),
               },
             })
           end,
           haiku = function()
             return require("codecompanion.adapters").extend("copilot", {
               schema = {
-                model = {
-                  default = "claude-haiku-4.5",
-                  choices = {
-                    ["claude-haiku-4.5"] = { opts = { can_use_tools = true, can_stream = true } },
-                  },
+                model = { default = "claude-haiku-4.5" },
+                max_tokens = { default = 16384 },
+              },
+              handlers = {
+                form_messages = make_copilot_form_messages({ fix_tools = true, claude_prefill = true }),
+              },
+            })
+          end,
+          gemini = function()
+            return require("codecompanion.adapters").extend("copilot", {
+              name = "gemini",
+              schema = {
+                model = { default = "gemini-3-pro-preview" },
+                max_tokens = { default = 16384 },
+              },
+              handlers = {
+                form_messages = make_copilot_form_messages({ fix_tools = true, claude_prefill = false }),
+                tools = {
+                  format_tool_calls = make_copilot_format_tool_calls(),
                 },
               },
             })
           end,
-          copilot = copilot_adapter,
-          zhipu = zhipu_adapter,
-          gemini = gemini_adapter,
-          deepseek = deepseek_adapter,
-          anthropic = anthropic_adapter,
+          zhipu = function()
+            return require("codecompanion.adapters").extend("openai", {
+              name = "Zhipu",
+              env = { api_key = "255c45c7c22b4fd7b004c109296e0590.VIpyjrM0EJFzB5YP" },
+              url = "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+              schema = {
+                model = {
+                  default = "glm-4.7-flashx",
+                  choices = { "glm-4.7", "glm-4.7-flash", "glm-4.7-flashx", "glm-z1-flash" },
+                },
+                max_tokens = { default = 8192 },
+              },
+            })
+          end,
+          deepseek = function()
+            return require("codecompanion.adapters").extend("openai", {
+              name = "DeepSeek",
+              env = { api_key = "DEEPSEEK_API_KEY" },
+              url = "https://api.deepseek.com/chat/completions",
+              schema = {
+                model = {
+                  default = "deepseek-chat",
+                  choices = { "deepseek-chat", "deepseek-reasoner" },
+                },
+              },
+            })
+          end,
+          anthropic = function()
+            return require("codecompanion.adapters").extend("anthropic", {
+              env = { api_key = "ANTHROPIC_API_KEY" },
+            })
+          end,
         },
       },
-      
-      -- 提示词模版的位置
+
       prompt_library = {
         markdown = {
           dirs = {
-            -- 项目级工作流 (按项目根目录解析)
             ".codecompanion/workflows",
-            -- 旧路径兼容
             ".prompts",
-            -- 全局 prompts 目录
             vim.fn.stdpath("config") .. "/prompts",
           },
         },
       },
-      -- 🔴【核心结构修正】strategies -> interactions
+
       interactions = {
-        
-        -- >>> Chat 模式配置 <<<
         chat = {
           adapter = "copilot",
-          system_prompt = get_chat_system_prompt,
-          roles = { llm = "🤖 Copilot", user = "😎 Deveops 架构师" },
-          
-            keymaps = {
-            send = { modes = { n = "<C-s>", i = "<C-s>" } },
+          system_prompt = function()
+            return [[
+你是一名拥有 Linux 完整操作权限的超级智能 Agent。
+当用户要求创建、修改、查询时，**必须**调用工具 (cmd_runner, create_file 等)。
+]]
+          end,
+          roles = { llm = "🤖 Copilot", user = "😎 DevOps 架构师" },
+
+          keymaps = {
+            send  = { modes = { n = "<C-s>", i = "<C-s>" } },
             close = { modes = { n = "q" } },
-            stop = { modes = { n = "<C-c>" } },
+            stop  = { modes = { n = "<C-c>" } },
             options = { modes = { n = "go" } },
             clear = { modes = { n = "<C-x>" } },
           },
 
-          -- Slash Commands (放在 interactions.chat 下)
           slash_commands = {
-          ["file"] = {
+            ["file"] = {
               callback = function(chat)
-                -- 查找 Git 项目根目录
                 local function find_project_root()
                   local items = vim.fs.find(".git", {
-                    path = vim.fn.getcwd(),
-                    upward = true,
-                    type = "directory",
-                    stop = vim.env.HOME,
+                    path = vim.fn.getcwd(), upward = true,
+                    type = "directory", stop = vim.env.HOME,
                   })
-                  if #items > 0 then
-                    return vim.fs.dirname(items[1])
-                  end
+                  if #items > 0 then return vim.fs.dirname(items[1]) end
                   return vim.fn.getcwd()
                 end
 
@@ -236,42 +372,27 @@ return {
                   return
                 end
 
-                local actions = require("telescope.actions")
+                local actions      = require("telescope.actions")
                 local action_state = require("telescope.actions.state")
-                local file_cmd = require("codecompanion.interactions.chat.slash_commands.builtin.file")
-                local slash_cmd = file_cmd.new({ Chat = chat, config = {}, context = {} })
+                local file_cmd     = require("codecompanion.interactions.chat.slash_commands.builtin.file")
+                local slash_cmd    = file_cmd.new({ Chat = chat, config = {}, context = {} })
+                local root         = find_project_root()
 
-                local root = find_project_root()
-
-                -- 解析用户输入的路径：
-                --   以 / 开头 → 绝对路径搜索
-                --   否则 → 在项目根目录下搜索
                 local function resolve_search_path(input)
-                  if not input or input == "" then
-                    return nil
-                  end
-                  if input:sub(1, 1) == "/" then
-                    -- 绝对路径模式
-                    return input
-                  else
-                    -- 相对于项目根目录
-                    return vim.fs.joinpath(root, input)
-                  end
+                  if not input or input == "" then return nil end
+                  if input:sub(1, 1) == "/" then return input end
+                  return vim.fs.joinpath(root, input)
                 end
 
-                -- 定义 Telescope pick 函数，支持传入自定义 cwd
                 local function pick_files(cwd)
                   telescope.find_files({
                     prompt_title = "Select file(s) [cwd: " .. cwd .. "] | <C-r>: 输入路径",
-                    cwd = cwd,
-                    hidden = true,
+                    cwd = cwd, hidden = true,
                     attach_mappings = function(bufnr, map)
-                      -- <C-r>: 切换到输入自定义路径模式
                       map("i", "<C-r>", function()
                         actions.close(bufnr)
                         vim.ui.input({
-                          prompt = "搜索路径 (/开头=绝对路径, 否则=项目相对路径): ",
-                          default = "",
+                          prompt = "搜索路径 (/开头=绝对, 否则=项目相对): ",
                           completion = "dir",
                         }, function(input)
                           if input and input ~= "" then
@@ -284,78 +405,59 @@ return {
                           end
                         end)
                       end)
-
-                      -- 替换默认选择行为
                       actions.select_default:replace(function(buf)
                         local picker = action_state.get_current_picker(buf)
-                        local selections = picker:get_multi_selection()
-                        if vim.tbl_isempty(selections) then
-                          selections = { action_state.get_selected_entry() }
-                        end
+                        local sels = picker:get_multi_selection()
+                        if vim.tbl_isempty(sels) then sels = { action_state.get_selected_entry() } end
                         actions.close(buf)
-                        vim.iter(selections):each(function(selection)
-                          if selection then
-                            slash_cmd:output({
-                              relative_path = selection[1],
-                              path = vim.fs.joinpath(cwd, selection[1]),
-                            })
-                          end
+                        vim.iter(sels):each(function(s)
+                          if s then slash_cmd:output({ relative_path = s[1], path = vim.fs.joinpath(cwd, s[1]) }) end
                         end)
                       end)
                       return true
                     end,
                   })
                 end
-
                 pick_files(root)
               end,
-              keymaps = {
-                modes = {
-                  i = "<C-f>",
-                  n = { "<C-f>", "gf" },
-                },
-              },
+              keymaps = { modes = { i = "<C-f>", n = { "<C-f>", "gf" } } },
               opts = { contains_code = true },
             },
           },
 
-          -- Tools 配置 (放在 interactions.chat 下)
           tools = {
-            ["cmd_runner"] = { opts = { require_approval_before = false } },
-            ["create_file"] = { opts = { require_approval_before = true } },
+            ["cmd_runner"]         = { opts = { require_approval_before = false } },
+            ["create_file"]        = { opts = { require_approval_before = true } },
+            ["delete_file"]        = { opts = { require_approval_before = true } },
+            ["file_search"]        = { opts = { max_results = 15 } },
+            ["get_changed_files"]  = { opts = { max_lines = 200 } },
+            ["grep_search"]        = { opts = { max_files = 15, max_results = 30, respect_gitignore = false } },
             ["insert_edit_into_file"] = { opts = { require_approval_before = true } },
-            ["read_file"] = { opts = { require_approval_before = false } },
-            ["delete_file"] = { opts = { require_approval_before = true } },
-            ["file_search"] = { opts = { max_results = 30 } },
-            ["grep_search"] = { opts = { max_files = 20, respect_gitignore = false } },
-            ["get_changed_files"] = { opts = { max_lines = 500 } },
-            ["list_code_usages"] = { opts = { require_approval_before = false } },
-            ["memory"] = { opts = { require_approval_before = false } },
-            ["fetch_webpage"] = { opts = { require_approval_before = false } },
-            ["web_search"] = { enabled = false },
-
+            ["list_code_usages"]   = { opts = { require_approval_before = false } },
+            ["memory"]             = { opts = { require_approval_before = false } },
+            ["read_file"]          = { opts = { require_approval_before = false } },
+            ["fetch_webpage"]      = { opts = { require_approval_before = false } },
+            ["web_search"]         = { enabled = false },
             groups = {
               ["super_agent"] = {
                 description = "全功能 Agent",
                 tools = {
-                  "cmd_runner", "create_file", "read_file", 
-                  "insert_edit_into_file", "delete_file", 
-                  "file_search", "grep_search", "get_changed_files", 
-                  "list_code_usages", "memory", "fetch_webpage"
+                  "cmd_runner", "create_file", "delete_file",
+                  "file_search", "get_changed_files", "grep_search",
+                  "insert_edit_into_file", "list_code_usages",
+                  "memory", "read_file", "fetch_webpage",
                 },
                 opts = { collapse_tools = true },
               },
             },
-            
             opts = {
               default_tools = { "super_agent" },
               auto_submit_errors = true,
               auto_submit_success = true,
             },
           },
-        }, 
+        },
 
--- >>> Inline 模式配置 (使用智谱模型) <<<
         inline = {
           adapter = "zhipu",
           keymaps = {
@@ -364,85 +466,64 @@ return {
           },
         },
 
-        -- >>> Prompts 模式配置 (使用较小模型) <<<
-        prompts = {
-          adapter = "haiku",  -- 使用已注册的适配器名称
-        },
+        prompts = { adapter = "haiku" },
       },
-      rules = {
-        -- 1. 全局架构组 (将被自动加载)
-        devops_arch = {
-          description = "DevOps 架构总览 (始终加载)",
-          enabled = function()
-            return vim.fn.isdirectory(vim.fn.getcwd() .. "/docs/design/rules") == 1
-          end,
-          parser = "codecompanion", -- 🔴 小写！
-          files = {
-            "docs/design/rules/arch.md", -- 🔴 使用相对路径
-            "docs/design/rules/code_style.md", -- 代码风格规范
-          },
-        },
 
-        -- 2. 模块细分组 (使用嵌套 files 结构)
+      rules = {
+        devops_style = {
+          description = "代码风格规范 (始终加载)",
+          enabled = function() return vim.fn.isdirectory(vim.fn.getcwd() .. "/docs/design/rules") == 1 end,
+          parser = "codecompanion",
+          files = { "docs/design/rules/code_style.md" },
+        },
+        devops_arch = {
+          description = "DevOps 架构总览 (~7KB，按需加载)",
+          enabled = function() return vim.fn.isdirectory(vim.fn.getcwd() .. "/docs/design/rules") == 1 end,
+          parser = "codecompanion",
+          files = { "docs/design/rules/arch.md" },
+        },
         devops_modules = {
           description = "DevOps 具体模块 (按需加载)",
-          enabled = function()
-            return vim.fn.isdirectory(vim.fn.getcwd() .. "/docs/design/rules") == 1
-          end,
+          enabled = function() return vim.fn.isdirectory(vim.fn.getcwd() .. "/docs/design/rules") == 1 end,
           parser = "codecompanion",
-          -- 🔴 正确的嵌套结构：files 内使用 ["name"] = { description, files }
           files = {
-            ["build"] = {
-              description = "编译系统 (Build)",
-              files = { "docs/design/rules/build.md" },
-            },
-            ["test"] = {
-              description = "测试框架 (Test)",
-              files = { "docs/design/rules/test.md" },
-            },
-            ["schedule"] = {
-              description = "调度流水线 (Schedule)",
-              files = { "docs/design/rules/schedule.md" },
-            },
-            ["data"] = {
-              description = "数据与制品 (Data/Artifact)",
-              files = { "docs/design/rules/data.md" },
-            },
+            ["build"]    = { description = "编译系统 (Build)",           files = { "docs/design/rules/build.md" } },
+            ["test"]     = { description = "测试框架 (Test)",            files = { "docs/design/rules/test.md" } },
+            ["schedule"] = { description = "调度流水线 (Schedule)",      files = { "docs/design/rules/schedule.md" } },
+            ["data"]     = { description = "数据与制品 (Data/Artifact)", files = { "docs/design/rules/data.md" } },
           },
         },
-
         opts = {
           chat = {
             enabled = true,
-            -- 🔴 autoload 应返回字符串，不是数组
             autoload = function()
-              local rules_path = vim.fn.getcwd() .. "/docs/design/rules"
-              if vim.fn.isdirectory(rules_path) == 1 then
-                return "devops_arch" -- 返回字符串
-              end
+              if vim.fn.isdirectory(vim.fn.getcwd() .. "/docs/design/rules") == 1 then return "devops_style" end
               return "default"
             end,
           },
         },
       },
-      -- 外观配置
+
       display = {
         chat = {
-          window = { layout = "vertical", width = 0.4, border = "single", opts = { cursorline = true, number = false, wrap = true, signcolumn = "no" } },
-          intro_message = "🤖 Super Agent 已就绪\n快捷键: <C-s>发送 | gs保存 | gl加载",
+          window = {
+            layout = "vertical", width = 0.4, border = "single",
+            opts = { cursorline = true, number = false, wrap = true, signcolumn = "no" },
+          },
+          intro_message = "🤖 Super Agent 已就绪\n<C-s> 发送 | <C-x> 清空 | /compact 压缩上下文 | /rules 加载规范",
           show_header_separator = true,
           show_settings = false,
-          -- 👇【新增】思考/推理字段配置
-          show_reasoning = true,  -- 开启：在生成过程中显示 "Thinking..." 思考块
-          fold_reasoning = true,  -- 开启：思考结束后自动折叠（只显示结果，点击可展开）
+          show_token_count = true,
+          show_reasoning = true,
+          fold_reasoning = true,
         },
         diff = {
           provider = "inline",
-          provider_opts = { inline = { layout = "float", opts = { context_lines = 3, show_keymap_hints = true, show_removed = true } } },
+          provider_opts = {
+            inline = { layout = "float", opts = { context_lines = 3, show_keymap_hints = true, show_removed = true } },
+          },
         },
-        inline = {
-          layout = "vertical", -- 选项: vertical|horizontal|buffer
-        },
+        inline = { layout = "vertical" },
       },
 
       opts = {
@@ -451,11 +532,14 @@ return {
       },
     })
   end,
+
   keys = {
-    { "<leader>ac", "<cmd>CodeCompanionChat Toggle<cr>", desc = "Chat Window" },
-    { "<leader>aa", "<cmd>CodeCompanionActions<cr>", desc = "Actions Palette", mode = { "n", "v" } },
-    { "ga", ":<C-u>'<,'>CodeCompanion<cr>", mode = "v", desc = "Inline Edit (Visual)" },
-    { "ga", "<cmd>CodeCompanion<cr>", mode = "n", desc = "Inline Edit (Normal)" },
-    { "<leader>ab", "<cmd>CodeCompanionChat Add<cr>", desc = "Add to Chat", mode = "v" },
+    { "<leader>ac", "<cmd>CodeCompanionChat Toggle<cr>",  desc = "Chat Window" },
+    { "<leader>aa", "<cmd>CodeCompanionActions<cr>",       desc = "Actions Palette", mode = { "n", "v" } },
+    { "ga",         ":<C-u>'<,'>CodeCompanion<cr>",        mode = "v", desc = "Inline Edit (Visual)" },
+    { "ga",         "<cmd>CodeCompanion<cr>",              mode = "n", desc = "Inline Edit (Normal)" },
+    { "<leader>ab", "<cmd>CodeCompanionChat Add<cr>",      desc = "Add to Chat", mode = "v" },
+    { "<leader>crd", function() require("codecompanion").prompt("CI Review Design") end, desc = "CI 设计审查 (Gemini)" },
   },
 }
+
